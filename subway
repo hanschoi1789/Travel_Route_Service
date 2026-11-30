@@ -1,0 +1,150 @@
+"""Local station/transfer CSVs combined with published train timetables."""
+from __future__ import annotations
+
+import copy
+import csv
+import math
+import re
+from collections import defaultdict
+from pathlib import Path
+
+try:
+    from .timetable import TIMETABLE_FILE, load_timetable
+except ImportError:
+    from timetable import TIMETABLE_FILE, load_timetable
+
+SUBWAY_PLATFORM_MINUTES = 3  # Street <-> platform, applied at both ends.
+
+
+
+
+SUBWAY_ASSUMPTIONS = (
+    f"지하철은 지원 구간의 1~9호선 공개 시간표(2026-06-30 파일)를 사용하며 9호선 급행을 포함합니다. "
+    f"요일·열차별 도착/출발시각으로 대기·환승을 계산합니다. 실시간 지연은 미반영하며, "
+    f"역 출입은 편도 {SUBWAY_PLATFORM_MINUTES}분으로 가정합니다. 버스는 기존 추정 시간표를 사용합니다."
+)
+
+FILES = (
+    "서울시 역사마스터 정보.csv",
+    "서울교통공사 역간거리 및 소요시간_240810.csv",
+    "서울교통공사_환승역거리 소요시간 정보_20250331.csv",
+)
+
+
+
+
+def read_csv(path):
+    for encoding in ("utf-8-sig", "cp949"):
+        try:
+            with Path(path).open(encoding=encoding, newline="") as stream:
+                return list(csv.DictReader(stream))
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"CSV 인코딩을 읽을 수 없습니다: {path}")
+
+
+def duration(text):
+    """These CSVs use minutes:seconds, not hours:minutes."""
+    minutes, seconds = str(text).strip().split(":")
+    return int(minutes) + int(seconds) / 60
+
+
+def station_name(text):
+    name = re.sub(r"\([^)]*\)", "", str(text)).strip().replace(" ", "")
+    return {"신내역": "신내"}.get(name, name)
+
+
+def station_id(line, name):
+    return f"subway:{line}:{station_name(name)}"
+
+
+
+
+def add_subway(db, folder):
+    """Copy bus DB and add only subway segments supported by all required CSVs."""
+    folder = Path(folder)
+    paths = [folder / name for name in FILES]
+    missing = [p.name for p in [*paths, folder / TIMETABLE_FILE] if not p.exists()]
+    if missing:
+        raise FileNotFoundError("지하철 데이터 파일이 없습니다: " + ", ".join(missing))
+    stations, segments, transfers = map(read_csv, paths)
+    result = copy.deepcopy(db)
+    stops, routes = result["stops"], result["routes"]
+    footpaths = result.setdefault("footpaths", {})
+    lookup = {}
+    for row in stations:
+        match = re.fullmatch(r"0?([1-9])호선(?:\(연장\))?", row["호선"].strip())
+        if match:
+            lookup[(match[1], station_name(row["역사명"]))] = (
+                float(row["위도"]), float(row["경도"]))
+    # Explicit aliases between the different publication dates of the CSVs.
+    for line, old, new in (("4", "당고개", "불암산"), ("7", "자양", "뚝섬유원지")):
+        if (line, old) not in lookup and (line, new) in lookup:
+            lookup[(line, old)] = lookup[(line, new)]
+    # The master file represents this shared station under line 5 only.
+    if ("2", "까치산") not in lookup and ("5", "까치산") in lookup:
+        lookup[("2", "까치산")] = lookup[("5", "까치산")]
+    # The 4-line and 7-line platforms have different names in these files.
+    if ("4", "총신대입구") not in lookup and ("4", "이수") in lookup:
+        lookup[("4", "총신대입구")] = lookup[("4", "이수")]
+    if ("7", "이수") not in lookup and ("7", "총신대입구") in lookup:
+        lookup[("7", "이수")] = lookup[("7", "총신대입구")]
+    grouped = defaultdict(list)
+    for row in segments:
+        grouped[row["호선"].strip()].append(row)
+    skipped = []
+    supported = [(line, station_name(row["역명"])) for line, rows in grouped.items() for row in rows]
+    supported += [(line, name) for line, name in lookup if line == "9"]
+    for line, name in supported:
+        location = lookup.get((line, name))
+        if location is None:
+            skipped.append(f"{line}호선 {name}")
+            continue
+        stops[station_id(line, name)] = [f"{name}역 ({line}호선)", *location]
+    timetable_routes, timetable_meta = load_timetable(folder, {s for s in stops if s.startswith("subway:")})
+    routes.update(timetable_routes)
+
+    def connect(a, b, minutes, meters):
+        if a != b and a in stops and b in stops:
+            footpaths.setdefault(a, []).append([b, minutes, meters])
+
+    for row in transfers:
+        match = re.fullmatch(r"([1-9])호선", row["환승노선"].strip())
+        if not match:
+            continue
+        name = station_name(row["환승역명"])
+        a = station_id(row["호선"].strip(), name)
+        target_name = "이수" if name == "총신대입구" and match[1] == "7" else name
+        target_name = "총신대입구" if name == "이수" and match[1] == "4" else target_name
+        b = station_id(match[1], target_name)
+        connect(a, b, duration(row["환승소요시간"]), float(row["환승거리"]))
+        # The existing table lists 9-line transfers from the 1~8-line side only.
+        if match[1] == "9":
+            connect(b, a, duration(row["환승소요시간"]), float(row["환승거리"]))
+
+    # Outdoor bus <-> subway links; metro <-> metro links use the explicit table.
+    from scipy.spatial import cKDTree
+    bus_ids = [s for s in db["stops"] if not s.startswith("subway:")]
+    if bus_ids:
+        from math import radians, cos, asin, sqrt, sin
+        lat0 = radians(sum(stops[s][1] for s in bus_ids) / len(bus_ids))
+        def xy(lat, lon):
+            return radians(lon) * 6371009 * cos(lat0), radians(lat) * 6371009
+        tree = cKDTree([xy(*stops[s][1:]) for s in bus_ids])
+        for sid in [s for s in stops if s.startswith("subway:")]:
+            lat, lon = stops[sid][1:]
+            for index in tree.query_ball_point(xy(lat, lon), 355):
+                bid = bus_ids[index]
+                blat, blon = stops[bid][1:]
+                h = sin(radians(lat - blat) / 2) ** 2 + cos(radians(lat)) * cos(radians(blat)) * sin(radians(lon - blon) / 2) ** 2
+                distance = 2 * 6371009 * asin(min(1, sqrt(h)))
+                if distance <= 350:
+                    meters = distance * result["meta"].get("detour_factor", 1.25)
+                    minutes = math.ceil(meters / result["meta"]["walk_m_per_min"]) + SUBWAY_PLATFORM_MINUTES
+                    connect(sid, bid, minutes, round(meters))
+                    connect(bid, sid, minutes, round(meters))
+    result["meta"]["subway"] = {
+        **timetable_meta, "platform_minutes": SUBWAY_PLATFORM_MINUTES,
+        "source": [*FILES, TIMETABLE_FILE], "skipped_stations": sorted(set(skipped)),
+    }
+    return result
