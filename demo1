@@ -1,0 +1,187 @@
+"""실행: python -m streamlit run demo.py (Python 3.11 이상, route_optimizer 폴더에서).
+
+Part 1(후보 추천) -> Part 2(최종 선정) -> Part 3(RAPTOR 경로 + 시간표 + 지도).
+Part 3 데이터(part3/raptor_db.json)가 없으면 먼저 python part3/preprocess_raptor.py 실행.
+"""
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+import json
+
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+from part1.part1 import PREFS, get_api_key, run_part1
+from part2.part2 import run_part2
+from part3.part3 import run_custom_part3
+
+ROOT = Path(__file__).resolve().parent
+
+def secret(name):
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except (FileNotFoundError, st.errors.StreamlitSecretNotFoundError):
+        return ""
+
+def show_frame(frame):
+    view = frame.copy()
+    view.attrs = {}
+    for column in view:
+        if view[column].dtype == object:
+            view[column] = view[column].map(
+                lambda value: json.dumps(value, ensure_ascii=False)
+                if isinstance(value, (dict, list, tuple)) else value
+            )
+    st.dataframe(view, use_container_width=True, hide_index=True)
+
+def downloads(folder, names):
+    for name in names:
+        path = folder / name
+        if path.exists():
+            st.download_button(
+                name, data=path.read_bytes(), file_name=name,
+                mime="application/json" if path.suffix == ".json" else "text/csv",
+                key=f"download_{folder.name}_{name}",
+            )
+
+def main():
+    st.set_page_config(page_title="여행 동선 최적화", page_icon="🧳", layout="wide")
+    st.title("🧳 여행 동선 플래너")
+    st.caption("취향별 후보 추천 → 영업시간 반영 최종 선정 → 자체 RAPTOR & OSM 실제 도로 궤적 시간표")
+
+    with st.form("trip_settings"):
+        left, right = st.columns(2)
+        with left:
+            region = st.text_input("여행 지역 (현재 서울시 종로구 최적화)", "서울")
+            main_name = st.text_input("꼭 방문할 메인 장소", "경복궁")
+            trip_date = st.date_input("여행 날짜", datetime.now(ZoneInfo("Asia/Seoul")).date())
+        with right:
+            transport = st.selectbox("이동 수단", ["대중교통", "도보", "자동차"])
+            radius = st.slider("검색 반경 (km)", 1, 20, 5)
+            count = st.radio("총 방문 장소 수 (식당 2곳 포함)", [6, 7], horizontal=True)
+        st.write("취향 점수")
+        columns = st.columns(len(PREFS))
+        preferences = {name: column.slider(name, 0, 5, 3) for name, column in zip(PREFS, columns)}
+        submitted = st.form_submit_button("1. 장소 추천 및 최종 선정", type="primary")
+
+    if submitted:
+        if not region.strip() or not main_name.strip() or not any(preferences.values()):
+            st.error("지역과 메인 장소를 입력하고, 하나 이상의 취향 점수를 1 이상으로 설정하세요.")
+        elif not get_api_key():
+            st.error("Google Places API 키를 환경변수 또는 .streamlit/secrets.toml에 설정하세요.")
+        else:
+            folder = ROOT / "outputs" / uuid4().hex
+            folder.mkdir(parents=True, exist_ok=True)
+            st.session_state.pop("planner", None)
+            stage = "Part 1 후보 추천"
+            try:
+                with st.status("여행 장소를 찾고 있습니다…", expanded=True) as status:
+                    st.write(stage)
+                    candidates = run_part1(
+                        region=region.strip(), main_name=main_name.strip(), preferences=preferences,
+                        radius_km=radius, transport=transport, total_places=count,
+                        trip_date=trip_date.isoformat(),
+                        output_csv=str(folder / "candidates.csv"),
+                        output_json=str(folder / "candidates.json"),
+                    )
+                    stage = "Part 2 상세 조회 및 최종 선정"
+                    st.write(stage)
+                    final = run_part2(
+                        candidates, refresh=False, output_csv=str(folder / "final_places.csv"),
+                        output_json=str(folder / "route_input.json"),
+                        output_audit=str(folder / "selection_audit.csv"),
+                    )
+                    st.session_state.planner = dict(folder=folder, candidates=candidates, final=final,
+                                                    transport=transport, date=trip_date.isoformat())
+                    status.update(label="최종 장소 선정 완료", state="complete")
+            except Exception as exc:
+                st.error(f"{stage} 실패: {exc}")
+
+    data = st.session_state.get("planner")
+    if not data:
+        return
+    folder, final = data["folder"], data["final"]
+    st.subheader("최종 선정 장소")
+    st.caption(f"{data['date']} · {data['transport']} · {len(final)}곳 / 식당 2곳. 아래 표는 방문 순서가 아닙니다.")
+    show_frame(final[[c for c in ["장소명", "주소", "식사구분", "평점", "평가수", "선정점수", "선정근거"] if c in final]])
+    with st.expander("전체 후보와 선정 결과 다운로드"):
+        show_frame(data["candidates"])
+        downloads(folder, ["candidates.csv", "candidates.json", "final_places.csv", "route_input.json", "selection_audit.csv"])
+
+    tourist = final[~final["식당여부"].astype(bool)]
+    labels = dict(zip(tourist["place_id"], tourist["장소명"]))
+    options = [None, *labels]
+    
+    with st.form("route_settings"):
+        st.subheader("자체 알고리즘 경로 설정")
+        a, b = st.columns(2)
+        start = a.selectbox("첫 방문지", options, format_func=lambda v: labels.get(v, "자동 선택"))
+        end = b.selectbox("마지막 관광지", options, format_func=lambda v: labels.get(v, "자동 선택"))
+        st.caption("장소 주변 1km 안의 모든 정류장을 후보로 RAPTOR를 돌리고, 걷는 게 더 빠르면 도보를 고릅니다.")
+        calculate = st.form_submit_button("2. 자체 엔진 경로 및 시간표 만들기", type="primary")
+        
+    if calculate:
+        if start is not None and start == end:
+            st.error("첫 방문지와 마지막 관광지를 다르게 선택하세요.")
+        else:
+            data.pop("route", None)
+            try:
+                with st.spinner("자체 RAPTOR 엔진 및 OSM 도로망(Map-matching) 연산 중입니다… 잠시만 기다려주세요."):
+                    google_key = secret("GOOGLE_PLACES_API_KEY")
+                    html_path = str(folder / "route_map_transit.html")
+                    
+                    # 💡 수정: 선택한 첫 방문지 / 마지막 관광지 이름을 추출하여 전달
+                    start_name = labels.get(start) if start else None
+                    end_name = labels.get(end) if end else None
+                    
+                    schedule_df, is_success = run_custom_part3(
+                        input_json=str(folder / "route_input.json"),
+                        raptor_db_path="raptor_db.json",          # part3 폴더 기준
+                        google_api_key=google_key,
+                        html_output_path=html_path,
+                        start_place_name=start_name,  # 추가됨
+                        end_place_name=end_name       # 추가됨
+                    )
+                    
+                    data["route"] = {
+                        "schedule_df": schedule_df,
+                        "is_success": is_success,
+                        "html_path": html_path
+                    }
+            except Exception as exc:
+                st.error(f"경로 계산 실패: {exc}")
+
+    result = data.get("route")
+    if result is not None:
+        st.subheader("🎉 대중교통 최적 시간표 및 실제 도로 궤적 지도")
+        if result.get("is_success"):
+            show_frame(result["schedule_df"])
+            
+            st.caption("🗺️ 구간마다 색이 다릅니다 · 실선 = 버스(라벨은 노선번호), 점선 = 도보 · 지도 오른쪽 위 목록에서 구간별로 켜고 끌 수 있습니다")
+            try:
+                try:
+                    with open(result["html_path"], "r", encoding="utf-8") as f:
+                        html_data = f.read()
+                except UnicodeDecodeError:
+                    with open(result["html_path"], "r", encoding="cp949", errors="ignore") as f:
+                        html_data = f.read()
+                
+                # 💡 핵심: iframe 내부에서 높이가 0px로 찌그러지는 현상 완벽 방지
+                html_data = html_data.replace("height: 100%;", "height: 600px; width: 100%;")
+                html_data = html_data.replace("height:100%;", "height: 600px; width: 100%;")
+                        
+                components.html(html_data, height=650, scrolling=False)
+            except Exception as e:
+                st.error(f"지도를 불러오지 못했습니다: {e}")
+                
+            result["schedule_df"].to_csv(folder / "route_schedule.csv", index=False, encoding='utf-8-sig')
+            downloads(folder, ["route_schedule.csv"])
+        else:
+            st.error("조건을 만족하는 경로를 찾지 못했습니다. 장소나 설정을 변경해 보세요.")
+
+if __name__ == "__main__":
+    main()
+    
+    
